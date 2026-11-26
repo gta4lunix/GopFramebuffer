@@ -31,6 +31,8 @@ extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void 
 extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
 extern "C" bool native_legacy_prepare_scanout(void);
 extern "C" void native_legacy_transfer_observed(IOReturn,const void *,uint64_t);
+// S5z20: one-shot exact inputs of the first scanout copy/fill rejection.
+extern "C" void native_legacy_transfer_failed(unsigned,const void *,const volatile void *,uint64_t,uint64_t,const void *,uint64_t,uint64_t,uint32_t,uint32_t,unsigned);
 extern "C" void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes);
 extern "C" void native_legacy_retirement_observed(IOService *);
 // GPU hand-off (boot-arg sheng-fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
@@ -261,8 +263,12 @@ public:
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
-            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+            volatile void *blankDestination=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
+            if(!native_legacy_fill_pixels(blankDestination,
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+                native_legacy_transfer_failed(1,request,blankDestination,
+                    bootMapping->getLength(),blank.v_rowBytes,nullptr,0,0,bw,bh,
+                    native_legacy_fill_reason(blankDestination,bootMapping->getLength(),blank.v_rowBytes,bw,bh));
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             __asm__ volatile("dsb sy" ::: "memory");
@@ -312,9 +318,14 @@ public:
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
-        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+        volatile void *scanout=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
+        const void *sourcePixels=reinterpret_cast<const void *>(source->getVirtualAddress());
+        if(!native_legacy_copy_layout(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
             source->getLength(),sourceStride,width,height)) {
+            native_legacy_transfer_failed(2,request,scanout,bootMapping->getLength(),video.v_rowBytes,
+                sourcePixels,source->getLength(),sourceStride,width,height,
+                native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                    source->getLength(),sourceStride,width,height));
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
         }
         // The two content scans read every pixel again; they only describe the first frames (the probe keeps 32).
@@ -349,9 +360,13 @@ public:
         }
         if(stored==UINT64_MAX) {
             shadowValid=false;
-            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
-                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+            if(!native_legacy_copy_pixels(scanout,
+                bootMapping->getLength(),video.v_rowBytes,sourcePixels,
                 source->getLength(),sourceStride,width,height)) {
+                native_legacy_transfer_failed(3,request,scanout,bootMapping->getLength(),video.v_rowBytes,
+                    sourcePixels,source->getLength(),sourceStride,width,height,
+                    native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                        source->getLength(),sourceStride,width,height));
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             stored=length;

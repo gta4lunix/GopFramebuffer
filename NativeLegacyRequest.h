@@ -63,6 +63,49 @@ static inline int native_legacy_fill_pixels(volatile void *destination,
     }
     return 1;
 }
+// Diagnostic reasons for the exact clauses of the two scanout helpers. The
+// helpers remain the authority; these functions run only after a helper has
+// refused a request, and the host test checks them against the helpers over
+// every clause. One bit per clause so the panic line can name the rejection.
+enum {
+    kNativeLegacyCopyDstNull=1u<<0,
+    kNativeLegacyCopySrcNull=1u<<1,
+    kNativeLegacyCopyDstAlign=1u<<2,
+    kNativeLegacyCopyDstStrideAlign=1u<<3,
+    kNativeLegacyCopyDstBounds=1u<<4,
+    kNativeLegacyCopySrcBounds=1u<<5,
+    kNativeLegacyCopyDstBytes=1u<<6,
+    kNativeLegacyCopySrcBytes=1u<<7,
+    kNativeLegacyCopyDstWrap=1u<<8,
+    kNativeLegacyCopySrcWrap=1u<<9,
+};
+static inline unsigned native_legacy_copy_reason(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride, const void *source,
+    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {
+    uintptr_t dst=(uintptr_t)destination, src=(uintptr_t)source;unsigned reason=0;
+    if (!dst) reason|=kNativeLegacyCopyDstNull;
+    if (!src) reason|=kNativeLegacyCopySrcNull;
+    if (dst&3) reason|=kNativeLegacyCopyDstAlign;
+    if (destinationStride&3) reason|=kNativeLegacyCopyDstStrideAlign;
+    if (!native_legacy_surface_bounds(width,height,destinationStride,destinationBytes,destinationBytes)) reason|=kNativeLegacyCopyDstBounds;
+    if (!native_legacy_surface_bounds(width,height,sourceStride,sourceBytes,sourceBytes)) reason|=kNativeLegacyCopySrcBounds;
+    if (destinationBytes>UINTPTR_MAX) reason|=kNativeLegacyCopyDstBytes;
+    if (sourceBytes>UINTPTR_MAX) reason|=kNativeLegacyCopySrcBytes;
+    if (dst>UINTPTR_MAX-destinationBytes) reason|=kNativeLegacyCopyDstWrap;
+    if (src>UINTPTR_MAX-sourceBytes) reason|=kNativeLegacyCopySrcWrap;
+    return reason;
+}
+static inline unsigned native_legacy_fill_reason(volatile void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride, uint32_t width, uint32_t height) {
+    uintptr_t dst=(uintptr_t)destination;unsigned reason=0;
+    if (!dst) reason|=kNativeLegacyCopyDstNull;
+    if (dst&3) reason|=kNativeLegacyCopyDstAlign;
+    if (destinationStride&3) reason|=kNativeLegacyCopyDstStrideAlign;
+    if (!native_legacy_surface_bounds(width,height,destinationStride,destinationBytes,destinationBytes)) reason|=kNativeLegacyCopyDstBounds;
+    if (destinationBytes>UINTPTR_MAX) reason|=kNativeLegacyCopyDstBytes;
+    if (dst>UINTPTR_MAX-destinationBytes) reason|=kNativeLegacyCopyDstWrap;
+    return reason;
+}
 // Observation only: count pixels whose color channels are not all zero and their bounding box, so
 // hardware photographs can tell an empty compositor frame from a display-path loss. out = count, minx,
 // miny, maxx, maxy (min fields are UINT64_MAX and max fields 0 when every pixel is black).
