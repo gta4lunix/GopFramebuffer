@@ -64,6 +64,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool primary=false;
     bool logicalPM=false;
     bool transferred=false;
+    // The panic screen (scripts/xnu-panic-screen.c) draws into the boot framebuffer and writes 0xC0FFEE11, 0x5CEEDA7A into the
+    // last row once its text is complete. A swap copy after that would paint over the only record of the panic, so the display
+    // stops presenting and only retires swaps. The marker is read from the scanout, not the client surface, because the panic
+    // screen writes the scanout directly.
+    bool panicLatched=false;
+    bool panicOwnsScanout(const PE_Video &video) const {
+        if(video.v_depth!=32 || video.v_height==0 || video.v_rowBytes<8)return false;
+        const uint64_t last=(uint64_t)(video.v_height-1)*video.v_rowBytes;
+        if(last+8>bootMapping->getLength())return false;
+        volatile const uint32_t *mark=reinterpret_cast<volatile const uint32_t *>(
+            reinterpret_cast<const uint8_t *>(bootMapping->getVirtualAddress())+last);
+        return mark[0]==0xC0FFEE11u && mark[1]==0x5CEEDA7Au;
+    }
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
     // every wait on it busy), so more than one can be pending.
@@ -243,6 +256,20 @@ public:
         if(enabled!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request))return;
+        // The panic screen owns the scanout once its marker is set. Retire the swap without a copy so the compositor keeps making
+        // progress, and leave the panic image as the last thing the GOP scans out.
+        {
+            PE_Video panicVideo={};
+            if(PE_current_console(&panicVideo) && panicVideo.v_baseAddr==bootMapping->getPhysicalAddress() &&
+               panicOwnsScanout(panicVideo)) {
+                if(!panicLatched) {
+                    panicLatched=true;
+                    IOLog("GTA4L-DISPLAY: panic screen owns the scanout; presenting stops\n");
+                }
+                finishTransfer(request);
+                return;
+            }
+        }
         // This bounded first-frame transfer preserves the original queue's
         // resource ownership. Separately gated retirement follows the copy;
         // neither path signals a hardware fence, announces a vblank or
