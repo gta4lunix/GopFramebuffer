@@ -56,6 +56,9 @@ extern "C" uint64_t mach_continuous_time(void);
 static inline bool nativeBgra(uint32_t format,uint32_t planes) {
     return (format==0x42475241 && !planes) || (format==0x26424741 && planes<=1);
 }
+// Raised by the panic screen (scripts/gta4l-panic-screen.c) before it draws. It lives outside the scanout so an
+// in-flight GOP copy cannot wipe it, unlike the last-row marker that only stops a second panic.
+extern "C" volatile uint32_t gta4l_panic_display_request = 0;
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
@@ -256,12 +259,18 @@ public:
         if(enabled!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request))return;
-        // The panic screen owns the scanout once its marker is set. Retire the swap without a copy so the compositor keeps making
-        // progress, and leave the panic image as the last thing the GOP scans out.
+        // The panic screen owns the scanout once its out-of-band request or its last-row marker is set. Retire the
+        // swap without a copy so the compositor keeps making progress, and leave the panic image as the last thing
+        // the GOP scans out.
         {
-            PE_Video panicVideo={};
-            if(PE_current_console(&panicVideo) && panicVideo.v_baseAddr==bootMapping->getPhysicalAddress() &&
-               panicOwnsScanout(panicVideo)) {
+            bool panicOwned=(gta4l_panic_display_request!=0);
+            if(!panicOwned) {
+                PE_Video panicVideo={};
+                panicOwned=PE_current_console(&panicVideo) &&
+                    panicVideo.v_baseAddr==bootMapping->getPhysicalAddress() &&
+                    panicOwnsScanout(panicVideo);
+            }
+            if(panicOwned) {
                 if(!panicLatched) {
                     panicLatched=true;
                     IOLog("GTA4L-DISPLAY: panic screen owns the scanout; presenting stops\n");
