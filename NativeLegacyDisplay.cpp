@@ -62,14 +62,16 @@ extern "C" volatile uint32_t gta4l_panic_display_request = 0;
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
-    uint32_t scanBudget=32;
+    // The two content scans read every pixel again and only describe the
+    // first frames; off by default (gta4l-fb-scan=<n> opts in).
+    uint32_t scanBudget=0;
     // Boot arguments the swap path reads on every frame, parsed once before
     // the base start publishes anything (their values cannot change later):
     // the gates, the reported refresh rate and the early-retire and
     // differential-copy choices.
     unsigned optValidate=0,optTransfer=0,optRetire=0,optCpuPresent=0;
     unsigned optVsyncHz=0,optVsyncFixed=0;
-    unsigned optEarlyRetire=1,optFbDiff=0;
+    unsigned optEarlyRetire=1,optFbDiff=0,optFbScan=0;
     void parseFrameOptions() {
         PE_parse_boot_argn("offline-legacy-validate",&optValidate,sizeof(optValidate));
         PE_parse_boot_argn("offline-legacy-transfer",&optTransfer,sizeof(optTransfer));
@@ -79,6 +81,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         PE_parse_boot_argn("sheng-vsync-fixed",&optVsyncFixed,sizeof(optVsyncFixed));
         PE_parse_boot_argn("sheng-early-retire",&optEarlyRetire,sizeof(optEarlyRetire));
         PE_parse_boot_argn("sheng-fb-diff",&optFbDiff,sizeof(optFbDiff));
+        PE_parse_boot_argn("gta4l-fb-scan",&optFbScan,sizeof(optFbScan));
+        scanBudget=optFbScan;
     }
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
