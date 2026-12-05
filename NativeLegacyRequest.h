@@ -200,6 +200,92 @@ static inline int native_legacy_copy_pixels(volatile void *destination,
     return 1;
 }
 
+// Normal-NC scanout (kIOMapWriteCombineCache) removes the device-memory
+// alignment rules, so whole 64-byte blocks can move through general-purpose
+// registers. Explicit ldp/stp keep this path free of FP/SIMD registers; the
+// caller still issues one dsb after the frame. The volatile path above
+// remains the fallback for an inhibit-cache mapping.
+#if defined(__aarch64__)
+static inline void native_legacy_copy64(void *destination,const void *source) {
+    __asm__ volatile(
+        "ldp x9, x10, [%0]\n\t"
+        "ldp x11, x12, [%0, #16]\n\t"
+        "ldp x13, x14, [%0, #32]\n\t"
+        "ldp x15, x16, [%0, #48]\n\t"
+        "stp x9, x10, [%1]\n\t"
+        "stp x11, x12, [%1, #16]\n\t"
+        "stp x13, x14, [%1, #32]\n\t"
+        "stp x15, x16, [%1, #48]"
+        :: "r"(source), "r"(destination)
+        : "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "memory");
+}
+static inline void native_legacy_fill64(void *destination,uint64_t pattern) {
+    __asm__ volatile(
+        "mov x9, %0\n\t"
+        "mov x10, %0\n\t"
+        "stp x9, x10, [%1]\n\t"
+        "stp x9, x10, [%1, #16]\n\t"
+        "stp x9, x10, [%1, #32]\n\t"
+        "stp x9, x10, [%1, #48]"
+        :: "r"(pattern), "r"(destination)
+        : "x9", "x10", "memory");
+}
+#else
+static inline void native_legacy_copy64(void *destination,const void *source) {
+    __builtin_memcpy(destination,source,64);
+}
+static inline void native_legacy_fill64(void *destination,uint64_t pattern) {
+    uint64_t block[8];
+    for (unsigned i=0;i<8;++i)block[i]=pattern;
+    __builtin_memcpy(destination,block,64);
+}
+#endif
+static inline int native_legacy_copy_pixels_nc(void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride, const void *source,
+    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {
+    if (!native_legacy_copy_layout((volatile void *)destination,
+        destinationBytes,destinationStride,source,sourceBytes,sourceStride,
+        width,height)) return 0;
+    uintptr_t dst=(uintptr_t)destination, src=(uintptr_t)source;
+    const int wide=!(dst&7) && !(destinationStride&7) && !(src&7) && !(sourceStride&7);
+    for (uint32_t row=0;row<height;++row) {
+        unsigned char *out=(unsigned char *)(dst+(uint64_t)row*destinationStride);
+        const unsigned char *in=(const unsigned char *)(src+(uint64_t)row*sourceStride);
+        uint32_t bytes=width*4,at=0;
+        if (wide) {
+            for (;at+64<=bytes;at+=64)native_legacy_copy64(out+at,in+at);
+        }
+        // Volatile 32-bit tail: never let the compiler vectorise it into
+        // FP/SIMD registers (the kernel path is GPR-only).
+        for (;at<bytes;at+=4) {
+            uint32_t value;
+            __builtin_memcpy(&value,in+at,4);
+            *(volatile uint32_t *)(out+at)=value;
+        }
+    }
+    return 1;
+}
+static inline int native_legacy_fill_pixels_nc(void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride,
+    uint32_t width, uint32_t height, uint32_t value) {
+    uintptr_t dst=(uintptr_t)destination;
+    if (!dst || (dst&3) || (destinationStride&3) ||
+        !native_legacy_surface_bounds(width,height,destinationStride,destinationBytes,destinationBytes) ||
+        destinationBytes>UINTPTR_MAX || dst>UINTPTR_MAX-destinationBytes) return 0;
+    const int wide=!(dst&7) && !(destinationStride&7);
+    const uint64_t pattern=((uint64_t)value<<32)|value;
+    for (uint32_t row=0;row<height;++row) {
+        unsigned char *out=(unsigned char *)(dst+(uint64_t)row*destinationStride);
+        uint32_t bytes=width*4,at=0;
+        if (wide) {
+            for (;at+64<=bytes;at+=64)native_legacy_fill64(out+at,pattern);
+        }
+        volatile uint32_t *tail=(volatile uint32_t *)(out+at);
+        for (;at<bytes;at+=4)*tail++=value;
+    }
+    return 1;
+}
+
 // Differential copy for the slow scanout memory: only 64-byte blocks that differ from the previous frame (kept in an ordinary
 // cached shadow buffer, rows packed at width*4) are stored to the device mapping. The shadow must start from a full copy
 // (valid=0 copies everything). Returns the number of bytes stored, or UINT64_MAX when the geometry needs the plain copy.

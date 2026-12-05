@@ -89,6 +89,35 @@ int main(void) {
         // A null request is never a slot owner.
         assert(native_legacy_validated_slot(slots,8,NULL)==-1);
     }
+    {
+        // Normal-NC copy/fill: 64-byte rows through non-volatile stores, a
+        // padded destination stride, a 12-byte tail row and refusals.
+        unsigned char src[2*80],dst[2*96];
+        memset(src,0x11,sizeof(src));memset(dst,0xcc,sizeof(dst));
+        for(unsigned i=0;i<64;++i){src[i]=(unsigned char)i;src[80+i]=(unsigned char)(i+64);}
+        assert(native_legacy_copy_pixels_nc(dst,sizeof(dst),96,src,sizeof(src),80,16,2));
+        for(unsigned row=0;row<2;++row){assert(!memcmp(dst+row*96,src+row*80,64));
+            for(unsigned i=64;i<96;++i)assert(dst[row*96+i]==0xcc);}
+        memset(dst,0xcc,sizeof(dst));
+        assert(native_legacy_fill_pixels_nc(dst,sizeof(dst),96,16,2,0xaabbccddU));
+        for(unsigned row=0;row<2;++row){const uint32_t *p=(const uint32_t *)(dst+row*96);
+            for(unsigned c=0;c<16;++c)assert(p[c]==0xaabbccddU);
+            for(unsigned i=64;i<96;++i)assert(dst[row*96+i]==0xcc);}
+        unsigned char s3[3*16],d3[3*20];
+        memset(s3,0x22,sizeof(s3));memset(d3,0xcc,sizeof(d3));
+        for(unsigned i=0;i<12;++i){s3[i]=(unsigned char)(0x30+i);s3[16+i]=(unsigned char)(0x40+i);s3[32+i]=(unsigned char)(0x50+i);}
+        assert(native_legacy_copy_pixels_nc(d3,sizeof(d3),20,s3,sizeof(s3),16,3,3));
+        for(unsigned row=0;row<3;++row){assert(!memcmp(d3+row*20,s3+row*16,12));
+            for(unsigned i=12;i<20;++i)assert(d3[row*20+i]==0xcc);}
+        memset(d3,0xcc,sizeof(d3));
+        assert(native_legacy_fill_pixels_nc(d3,sizeof(d3),20,3,3,0x11223344U));
+        for(unsigned row=0;row<3;++row){const uint32_t *p=(const uint32_t *)(d3+row*20);
+            for(unsigned c=0;c<3;++c)assert(p[c]==0x11223344U);
+            for(unsigned i=12;i<20;++i)assert(d3[row*20+i]==0xcc);}
+        assert(!native_legacy_copy_pixels_nc(NULL,sizeof(d3),20,s3,sizeof(s3),16,3,3));
+        assert(!native_legacy_copy_pixels_nc(d3,sizeof(d3),21,s3,sizeof(s3),16,3,3));
+        assert(!native_legacy_fill_pixels_nc(d3,sizeof(d3)-1,20,3,3,0));
+    }
     assert(native_legacy_surface_bounds(800,600,3328,1998848,1998848));
     assert(native_legacy_surface_bounds(800,600,3200,1920000,1920000));
     assert(!native_legacy_surface_bounds(800,600,3199,1920000,1920000));

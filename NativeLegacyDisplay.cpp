@@ -51,6 +51,9 @@ extern "C" void native_legacy_vsync_notify(void *display,uint64_t timestamp,uint
 extern "C" bool native_legacy_set_refresh_properties(void *display);
 extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
 extern "C" uint64_t mach_continuous_time(void);
+// PoC D-cache invalidate over a contiguous range (osfmk/arm/caches.c). The
+// cached Copyback source mapping is flushed once per frame before reading.
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t,size_t);
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
 static inline bool nativeBgra(uint32_t format,uint32_t planes) {
@@ -72,6 +75,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     unsigned optValidate=0,optTransfer=0,optRetire=0,optCpuPresent=0;
     unsigned optVsyncHz=0,optVsyncFixed=0;
     unsigned optEarlyRetire=1,optFbDiff=0,optFbScan=0;
+    // Scanout write-combining and the cached Copyback source mapping are on
+    // by default; gta4l-fb-wc=0 and gta4l-fb-cached=0 are the A/B escapes.
+    unsigned optFbWc=1,optFbCached=1;
     void parseFrameOptions() {
         PE_parse_boot_argn("offline-legacy-validate",&optValidate,sizeof(optValidate));
         PE_parse_boot_argn("offline-legacy-transfer",&optTransfer,sizeof(optTransfer));
@@ -82,8 +88,35 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         PE_parse_boot_argn("sheng-early-retire",&optEarlyRetire,sizeof(optEarlyRetire));
         PE_parse_boot_argn("sheng-fb-diff",&optFbDiff,sizeof(optFbDiff));
         PE_parse_boot_argn("gta4l-fb-scan",&optFbScan,sizeof(optFbScan));
+        PE_parse_boot_argn("gta4l-fb-wc",&optFbWc,sizeof(optFbWc));
+        PE_parse_boot_argn("gta4l-fb-cached",&optFbCached,sizeof(optFbCached));
         scanBudget=optFbScan;
     }
+    // Four cached source mappings (QuartzCore uses 2-3 surfaces). Each entry
+    // holds a retain on the descriptor and its Copyback map; the oldest is
+    // replaced when all four are live. A per-frame map is the escape path.
+    struct CachedSource {IOMemoryDescriptor *desc=nullptr;IOMemoryMap *map=nullptr;uint64_t use=0;};
+    CachedSource sources[4];
+    uint64_t sourceClock=0;
+    IOMemoryMap *cachedSource(IOMemoryDescriptor *memory,uint64_t allocation) {
+        for(auto &entry: sources) if(entry.desc==memory) {
+            if(entry.map && entry.map->getLength()>=allocation) {entry.use=++sourceClock;return entry.map;}
+            OSSafeReleaseNULL(entry.map);
+            IOMemoryMap *map=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+            if(!map || map->getLength()<allocation){OSSafeReleaseNULL(map);return nullptr;}
+            entry.map=map;entry.use=++sourceClock;return map;
+        }
+        CachedSource *slot=nullptr;
+        for(auto &entry: sources) if(!entry.desc){slot=&entry;break;}
+        if(!slot){slot=&sources[0];for(auto &entry: sources)if(entry.use<slot->use)slot=&entry;}
+        OSSafeReleaseNULL(slot->map);OSSafeReleaseNULL(slot->desc);
+        IOMemoryMap *map=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+        if(!map || map->getLength()<allocation){OSSafeReleaseNULL(map);return nullptr;}
+        memory->retain();
+        slot->desc=memory;slot->map=map;slot->use=++sourceClock;
+        return map;
+    }
+    void releaseSources() {for(auto &entry: sources){OSSafeReleaseNULL(entry.map);OSSafeReleaseNULL(entry.desc);}}
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
     bool logicalPM=false;
@@ -187,9 +220,9 @@ public:
         if(shadow){IOFreeAligned(shadow,(vm_size_t)shadowBytes);shadow=nullptr;}
         shadowBytes=0;shadowValid=false;
     }
-    void free() override {stopVsync();releaseShadow();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {stopVsync();releaseShadow();releaseSources();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
-        stopVsync();releaseShadow();
+        stopVsync();releaseShadow();releaseSources();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
@@ -331,8 +364,12 @@ public:
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             volatile void *blankDestination=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
-            if(!native_legacy_fill_pixels(blankDestination,
-                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+            const bool filled=optFbWc==1
+                ? native_legacy_fill_pixels_nc(const_cast<void *>(blankDestination),
+                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)
+                : native_legacy_fill_pixels(blankDestination,
+                    bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U);
+            if(!filled) {
                 native_legacy_transfer_failed(1,request,blankDestination,
                     bootMapping->getLength(),blank.v_rowBytes,nullptr,0,0,bw,bh,
                     native_legacy_fill_reason(blankDestination,bootMapping->getLength(),blank.v_rowBytes,bw,bh));
@@ -382,19 +419,30 @@ public:
             }
             return;
         }
-        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly);
+        bool sourceOwned=true;
+        IOMemoryMap *source=optFbCached==1?cachedSource(memory,allocation):nullptr;
+        if(source)sourceOwned=false;
+        else source=memory->map(kIOMapAnywhere|kIOMapReadOnly);
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
-            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+            if(sourceOwned)OSSafeReleaseNULL(source);
+            native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
         volatile void *scanout=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
         const void *sourcePixels=reinterpret_cast<const void *>(source->getVirtualAddress());
+        if(!sourceOwned) {
+            // The source surface is written Normal-NC by userland; invalidate
+            // stale line in the held Copyback mapping once, before the copy.
+            uint64_t flushBytes=(uint64_t)sourceStride*height;
+            if(flushBytes>source->getLength())flushBytes=source->getLength();
+            FlushPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(sourcePixels),(size_t)flushBytes);
+        }
         if(!native_legacy_copy_layout(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
             source->getLength(),sourceStride,width,height)) {
             native_legacy_transfer_failed(2,request,scanout,bootMapping->getLength(),video.v_rowBytes,
                 sourcePixels,source->getLength(),sourceStride,width,height,
                 native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
                     source->getLength(),sourceStride,width,height));
-            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            if(sourceOwned)OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
         }
         // The two content scans read every pixel again; they only describe the first frames (the probe keeps 32).
         if(scanBudget) {
@@ -409,7 +457,7 @@ public:
         // The CPU path already prepared above unless a GPU offer was refused;
         // prepare once, not twice, per presented frame.
         if(!prepared && !native_legacy_prepare_scanout()) {
-            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+            if(sourceOwned)OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
         uint64_t stored=UINT64_MAX;
@@ -428,20 +476,25 @@ public:
         }
         if(stored==UINT64_MAX) {
             shadowValid=false;
-            if(!native_legacy_copy_pixels(scanout,
-                bootMapping->getLength(),video.v_rowBytes,sourcePixels,
-                source->getLength(),sourceStride,width,height)) {
+            const bool copied=optFbWc==1
+                ? native_legacy_copy_pixels_nc(const_cast<void *>(scanout),
+                    bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                    source->getLength(),sourceStride,width,height)
+                : native_legacy_copy_pixels(scanout,
+                    bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                    source->getLength(),sourceStride,width,height);
+            if(!copied) {
                 native_legacy_transfer_failed(3,request,scanout,bootMapping->getLength(),video.v_rowBytes,
                     sourcePixels,source->getLength(),sourceStride,width,height,
                     native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
                         source->getLength(),sourceStride,width,height));
-                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+                if(sourceOwned)OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             stored=length;
         }
         __asm__ volatile("dsb sy" ::: "memory");
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
-        OSSafeReleaseNULL(source);transferred=true;
+        if(sourceOwned)OSSafeReleaseNULL(source);transferred=true;
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         finishTransfer(request);
     }
@@ -579,7 +632,11 @@ public:
            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
            video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
            video.v_rowBytes>UINT64_MAX/video.v_height)return false;
-        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
+        // The GOP window is normal DDR (SYS_MEM_CAP) inside /chosen
+        // dram-base..dram-size, so write-combining maps it Normal-NC (MAIR
+        // 0x44) with no device alignment rules. Inhibit-cache is the escape.
+        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,
+            optFbWc==1?kIOMapWriteCombineCache:kIOMapInhibitCache);
         if(!mapping)return false;
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
