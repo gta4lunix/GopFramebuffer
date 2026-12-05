@@ -34,6 +34,37 @@ static inline int native_legacy_refresh_attributes(unsigned hz,unsigned fixed) {
     return hz>=15 && hz<=240 && (hz!=60 || fixed==1);
 }
 
+// Packed original swap-request geometry. Offsets 17 and 81 are the source and
+// destination full-frame rectangles; 816/820 are written by the original
+// family from the display dimensions (NativeLegacyDisplay+5808/+5812), so they
+// describe the destination, never the source canvas. The source size comes
+// from rect0, which is why Display Zoom (for example 1536x2048 -> 1200x2000)
+// must not be compared against 816/820. Every source geometry up to 16384 per
+// axis is accepted; the only destination is the GOP display.
+typedef struct NativeLegacySwapGeometry {
+    uint32_t sourceWidth,sourceHeight,width,height;
+} NativeLegacySwapGeometry;
+static inline int native_legacy_request_geometry(const unsigned char *request,
+    uint32_t width,uint32_t height,NativeLegacySwapGeometry *geometry) {
+    if (!request || !geometry || !width || !height || width>16384 || height>16384)
+        return 0;
+    uint32_t source[4]={},destination[4]={};
+    __builtin_memcpy(source,request+17,sizeof(source));
+    __builtin_memcpy(destination,request+81,sizeof(destination));
+    if (source[0] || source[1] || !source[2] || !source[3] ||
+        source[2]>16384 || source[3]>16384) return 0;
+    if (destination[0] || destination[1] ||
+        destination[2]!=width || destination[3]!=height) return 0;
+    geometry->sourceWidth=source[2];geometry->sourceHeight=source[3];
+    geometry->width=width;geometry->height=height;
+    return 1;
+}
+static inline int native_legacy_geometry_is_native(
+    const NativeLegacySwapGeometry *geometry) {
+    return geometry && geometry->sourceWidth==geometry->width &&
+           geometry->sourceHeight==geometry->height;
+}
+
 // Accepted swaps wait in a small fixed table until the family retires them.
 // A request already in the table keeps its slot; a new one takes the first
 // free slot; a table with every slot pending refuses the new request (-1).

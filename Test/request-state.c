@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../NativeLegacyRequest.h"
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 int main(void) {
     assert(native_legacy_single_layer_state(1,0,0));
@@ -157,6 +158,78 @@ int main(void) {
         assert(!native_legacy_refresh_attributes(14,1));
         assert(!native_legacy_refresh_attributes(241,1));
         assert(!native_legacy_refresh_attributes(0,1));
+    }
+    {
+        // Packed request geometry: 816/820 are the destination dimensions
+        // written by the original family, so the source canvas comes from
+        // rect0. A 1536x2048 source must pass; this is the Zoom regression.
+        unsigned char request[1288];
+        NativeLegacySwapGeometry geometry;
+        const struct {uint32_t sw,sh,dw,dh;int ok,native;} cases[]={
+            {1200,2000,1200,2000,1,1},
+            {1536,2048,1200,2000,1,0},
+            {800,600,1200,2000,1,0},
+            {2160,1620,1200,2000,1,0},
+            {2048,1536,1200,2000,1,0},
+            {0,2000,1200,2000,0,0},
+            {1536,0,1200,2000,0,0},
+            {16385,2048,1200,2000,0,0},
+            {1536,2048,1199,2000,0,0},
+        };
+        for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);++i){
+            uint32_t source[4]={0,0,cases[i].sw,cases[i].sh};
+            uint32_t destination[4]={0,0,cases[i].dw,cases[i].dh};
+            uint32_t destinationW=cases[i].dw,destinationH=cases[i].dh;
+            memset(request,0,sizeof(request));
+            memcpy(request+17,source,sizeof(source));
+            memcpy(request+81,destination,sizeof(destination));
+            memcpy(request+816,&destinationW,4);memcpy(request+820,&destinationH,4);
+            memset(&geometry,0,sizeof(geometry));
+            const int got=native_legacy_request_geometry(request,1200,2000,&geometry);
+            assert(got==cases[i].ok);
+            if(got){
+                assert(geometry.sourceWidth==cases[i].sw && geometry.sourceHeight==cases[i].sh);
+                assert(geometry.width==1200 && geometry.height==2000);
+                assert(native_legacy_geometry_is_native(&geometry)==cases[i].native);
+            }
+        }
+        uint32_t source[4]={1,0,1536,2048},destination[4]={0,0,1200,2000};
+        memset(request,0,sizeof(request));
+        memcpy(request+17,source,sizeof(source));memcpy(request+81,destination,sizeof(destination));
+        assert(!native_legacy_request_geometry(request,1200,2000,&geometry));
+        source[0]=0;source[1]=1;
+        memcpy(request+17,source,sizeof(source));
+        assert(!native_legacy_request_geometry(request,1200,2000,&geometry));
+        assert(!native_legacy_request_geometry(NULL,1200,2000,&geometry));
+        assert(!native_legacy_request_geometry(request,0,2000,&geometry));
+        assert(!native_legacy_request_geometry(request,1200,2000,NULL));
+    }
+    {
+        // The real Zoom geometry: 1536x2048 -> 1200x2000. Place markers at
+        // the source pixel each probed destination samples and verify them.
+        const uint32_t sourceW=1536,sourceH=2048,width=1200,height=2000;
+        unsigned char *source=malloc((size_t)sourceW*sourceH*4);
+        unsigned char *destination=malloc((size_t)width*height*4);
+        assert(source && destination);
+        memset(source,0x33,(size_t)sourceW*sourceH*4);
+        memset(destination,0,(size_t)width*height*4);
+        const struct {uint32_t x,y,value;} probes[]={
+            {0,0,0xffff0001U},{width-1,0,0xff00ff02U},
+            {0,height-1,0xffff0003U},{width-1,height-1,0x0000ff04U},
+            {width/2,height/2,0x12345678U}};
+        for(unsigned i=0;i<sizeof(probes)/sizeof(probes[0]);++i){
+            const uint32_t sourceX=(uint32_t)(((uint64_t)probes[i].x*sourceW)/width);
+            const uint32_t sourceY=(uint32_t)(((uint64_t)probes[i].y*sourceH)/height);
+            memcpy(source+((size_t)sourceY*sourceW+sourceX)*4,&probes[i].value,4);
+        }
+        assert(native_legacy_copy_scaled(destination,(uint64_t)width*height*4,(uint64_t)width*4,
+            source,(uint64_t)sourceW*sourceH*4,(uint64_t)sourceW*4,sourceW,sourceH,width,height));
+        for(unsigned i=0;i<sizeof(probes)/sizeof(probes[0]);++i){
+            uint32_t value=0;
+            memcpy(&value,destination+((size_t)probes[i].y*width+probes[i].x)*4,4);
+            assert(value==probes[i].value);
+        }
+        free(destination);free(source);
     }
     assert(native_legacy_surface_bounds(800,600,3328,1998848,1998848));
     assert(native_legacy_surface_bounds(800,600,3200,1920000,1920000));
