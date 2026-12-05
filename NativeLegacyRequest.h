@@ -27,6 +27,13 @@ static inline int native_legacy_blank_state(uint32_t updated,
     return background == 0;
 }
 
+// The family's generic slot 301 reports the 24..60 Hz range. Publish the
+// requested rate for 15..240 Hz; 60 Hz only when the caller asks for the
+// fixed rate, because the generic 1/60 is already correct without it.
+static inline int native_legacy_refresh_attributes(unsigned hz,unsigned fixed) {
+    return hz>=15 && hz<=240 && (hz!=60 || fixed==1);
+}
+
 // Accepted swaps wait in a small fixed table until the family retires them.
 // A request already in the table keeps its slot; a new one takes the first
 // free slot; a table with every slot pending refuses the new request (-1).
@@ -282,6 +289,54 @@ static inline int native_legacy_fill_pixels_nc(void *destination,
         }
         volatile uint32_t *tail=(volatile uint32_t *)(out+at);
         for (;at<bytes;at+=4)*tail++=value;
+    }
+    return 1;
+}
+
+// Full-frame nearest-neighbour scaling for Display Zoom (for example
+// 1536x2048 -> 1200x2000). The source canvas and the destination display are
+// bounded independently; a repeated source row reuses the previous output
+// row instead of scaling it again. Scalar 32-bit accesses keep it safe for
+// both scanout mappings and free of FP/SIMD registers.
+static inline int native_legacy_scaled_layout(void *destination,
+    uint64_t destinationBytes,uint64_t destinationStride,const void *source,
+    uint64_t sourceBytes,uint64_t sourceStride,uint32_t sourceWidth,
+    uint32_t sourceHeight,uint32_t width,uint32_t height) {
+    uintptr_t dst=(uintptr_t)destination,src=(uintptr_t)source;
+    if (!dst || !src || (dst&3) || (destinationStride&3) || (sourceStride&3) ||
+        !native_legacy_surface_bounds(width,height,destinationStride,destinationBytes,destinationBytes) ||
+        !native_legacy_surface_bounds(sourceWidth,sourceHeight,sourceStride,sourceBytes,sourceBytes) ||
+        destinationBytes>UINTPTR_MAX || sourceBytes>UINTPTR_MAX ||
+        dst>UINTPTR_MAX-destinationBytes || src>UINTPTR_MAX-sourceBytes) return 0;
+    return 1;
+}
+static inline int native_legacy_copy_scaled(void *destination,
+    uint64_t destinationBytes,uint64_t destinationStride,const void *source,
+    uint64_t sourceBytes,uint64_t sourceStride,uint32_t sourceWidth,
+    uint32_t sourceHeight,uint32_t width,uint32_t height) {
+    if (!native_legacy_scaled_layout(destination,destinationBytes,destinationStride,
+        source,sourceBytes,sourceStride,sourceWidth,sourceHeight,width,height)) return 0;
+    uintptr_t dst=(uintptr_t)destination,src=(uintptr_t)source;
+    uint32_t previousSourceRow=UINT32_MAX;
+    uintptr_t previousDestinationRow=0;
+    for (uint32_t y=0;y<height;++y) {
+        const uint32_t sourceY=(uint32_t)(((uint64_t)y*sourceHeight)/height);
+        unsigned char *out=(unsigned char *)(dst+(uint64_t)y*destinationStride);
+        if (sourceY==previousSourceRow && previousDestinationRow) {
+            const volatile uint32_t *previous=(const volatile uint32_t *)previousDestinationRow;
+            volatile uint32_t *target=(volatile uint32_t *)out;
+            for (uint32_t x=0;x<width;++x)target[x]=previous[x];
+        } else {
+            const unsigned char *in=(const unsigned char *)(src+(uint64_t)sourceY*sourceStride);
+            volatile uint32_t *target=(volatile uint32_t *)out;
+            for (uint32_t x=0;x<width;++x) {
+                const uint32_t sourceX=(uint32_t)(((uint64_t)x*sourceWidth)/width);
+                uint32_t value;
+                __builtin_memcpy(&value,in+(uint64_t)sourceX*4,4);
+                target[x]=value;
+            }
+        }
+        previousSourceRow=sourceY;previousDestinationRow=(uintptr_t)out;
     }
     return 1;
 }

@@ -118,6 +118,46 @@ int main(void) {
         assert(!native_legacy_copy_pixels_nc(d3,sizeof(d3),21,s3,sizeof(s3),16,3,3));
         assert(!native_legacy_fill_pixels_nc(d3,sizeof(d3)-1,20,3,3,0));
     }
+    {
+        // Nearest-neighbour scaling: 5x3 -> 3x4 with a repeated source row,
+        // padded destination stride, the 1:1 mapping and refusals.
+        unsigned char src[3*20],dst[4*20];
+        memset(src,0x11,sizeof(src));
+        for(unsigned y=0;y<3;++y)for(unsigned x=0;x<5;++x){
+            uint32_t v=0xaa000000U|(y<<8)|x;
+            memcpy(src+y*20+x*4,&v,4);
+        }
+        memset(dst,0xcc,sizeof(dst));
+        assert(native_legacy_copy_scaled(dst,sizeof(dst),20,src,sizeof(src),20,5,3,3,4));
+        for(unsigned y=0;y<4;++y){
+            const uint32_t *row=(const uint32_t *)(dst+y*20);
+            unsigned sy=y*3/4;
+            for(unsigned x=0;x<3;++x){
+                unsigned sx=x*5/3;
+                assert(row[x]==(0xaa000000U|(sy<<8)|sx));
+            }
+            for(unsigned i=12;i<20;++i)assert(dst[y*20+i]==0xcc);
+        }
+        unsigned char same[3*20];memset(same,0xcc,sizeof(same));
+        assert(native_legacy_copy_scaled(same,sizeof(same),20,src,sizeof(src),20,5,3,5,3));
+        for(unsigned y=0;y<3;++y)assert(!memcmp(same+y*20,src+y*20,20));
+        assert(!native_legacy_copy_scaled(NULL,sizeof(dst),20,src,sizeof(src),20,5,3,3,4));
+        assert(!native_legacy_copy_scaled(dst,sizeof(dst)-1,20,src,sizeof(src),20,5,3,3,4));
+        assert(!native_legacy_copy_scaled(dst,sizeof(dst),21,src,sizeof(src),20,5,3,3,4));
+        assert(!native_legacy_copy_scaled(dst,sizeof(dst),20,src,sizeof(src),20,0,3,3,4));
+    }
+    {
+        // Refresh attributes: 60 Hz only when fixed; 15..240 otherwise.
+        assert(native_legacy_refresh_attributes(60,1));
+        assert(!native_legacy_refresh_attributes(60,0));
+        assert(native_legacy_refresh_attributes(30,0));
+        assert(native_legacy_refresh_attributes(120,0));
+        assert(native_legacy_refresh_attributes(15,0));
+        assert(native_legacy_refresh_attributes(240,0));
+        assert(!native_legacy_refresh_attributes(14,1));
+        assert(!native_legacy_refresh_attributes(241,1));
+        assert(!native_legacy_refresh_attributes(0,1));
+    }
     assert(native_legacy_surface_bounds(800,600,3328,1998848,1998848));
     assert(native_legacy_surface_bounds(800,600,3200,1920000,1920000));
     assert(!native_legacy_surface_bounds(800,600,3199,1920000,1920000));

@@ -279,8 +279,9 @@ public:
         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
-        unsigned hz=optVsyncHz;
-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        // 60 Hz is the family's generic rate; publishing it (or any other
+        // 15..240 Hz request) now follows the same gate as the attributes.
+        if(primary && native_legacy_refresh_attributes(optVsyncHz,optVsyncFixed))native_legacy_set_refresh_properties(this);
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
@@ -292,7 +293,7 @@ public:
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
         unsigned hz=optVsyncHz;
-        if(hz<=60 || hz>240)return true;
+        if(!native_legacy_refresh_attributes(hz,optVsyncFixed))return true;
         unsigned locked=optVsyncFixed;
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
@@ -320,6 +321,9 @@ public:
         if(optTransfer!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request))return;
+        uint32_t canvasW=0,canvasH=0;
+        memcpy(&canvasW,reinterpret_cast<const unsigned char *>(request)+816,4);
+        memcpy(&canvasH,reinterpret_cast<const unsigned char *>(request)+820,4);
         // The panic screen owns the scanout once its out-of-band request or its last-row marker is set. Retire the
         // swap without a copy so the compositor keeps making progress, and leave the panic image as the last thing
         // the GOP scans out.
@@ -385,14 +389,18 @@ public:
             return;
         }
         if(!surface->metaCast("IOSurface"))return;
+        if(!canvasW || !canvasH || canvasW>16384 || canvasH>16384) {
+            native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+        }
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
-        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+        const bool sameSize=canvasW==width && canvasH==height;
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(canvasW,canvasH,sourceStride,allocation,memory->getLength()) ||
+           native_legacy_surface_width(surface)<canvasW || native_legacy_surface_height(surface)<canvasH ||
            !nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
@@ -406,7 +414,7 @@ public:
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             prepared=true;
         }
-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
+        if(!gpuBypass && sameSize && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);
             shadowValid=false;gpuRequest=request;gpuLength=length;transferred=true;
@@ -432,26 +440,34 @@ public:
         if(!sourceOwned) {
             // The source surface is written Normal-NC by userland; invalidate
             // stale line in the held Copyback mapping once, before the copy.
-            uint64_t flushBytes=(uint64_t)sourceStride*height;
+            uint64_t flushBytes=(uint64_t)sourceStride*canvasH;
             if(flushBytes>source->getLength())flushBytes=source->getLength();
             FlushPoC_DcacheRegion(reinterpret_cast<vm_offset_t>(sourcePixels),(size_t)flushBytes);
         }
-        if(!native_legacy_copy_layout(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
-            source->getLength(),sourceStride,width,height)) {
+        const bool layoutOk=sameSize
+            ? native_legacy_copy_layout(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                source->getLength(),sourceStride,width,height)
+            : native_legacy_scaled_layout(const_cast<void *>(scanout),bootMapping->getLength(),video.v_rowBytes,
+                sourcePixels,source->getLength(),sourceStride,canvasW,canvasH,width,height);
+        if(!layoutOk) {
+            const uint32_t failW=sameSize?width:canvasW,failH=sameSize?height:canvasH;
+            const unsigned failReason=sameSize
+                ? native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                    source->getLength(),sourceStride,width,height)
+                : 0;
             native_legacy_transfer_failed(2,request,scanout,bootMapping->getLength(),video.v_rowBytes,
-                sourcePixels,source->getLength(),sourceStride,width,height,
-                native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
-                    source->getLength(),sourceStride,width,height));
+                sourcePixels,source->getLength(),sourceStride,failW,failH,failReason);
             if(sourceOwned)OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
         }
         // The two content scans read every pixel again; they only describe the first frames (the probe keeps 32).
+        const uint32_t scanW=sameSize?width:canvasW,scanH=sameSize?height:canvasH;
         if(scanBudget) {
             --scanBudget;
             uint64_t scan[5];
-            if(native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,scan))
+            if(native_legacy_frame_scan(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,scanW,scanH,scan))
                 native_legacy_frame_observed(0,scan[0],scan[1],scan[2],scan[3],scan[4]);
             uint32_t colors[4];uint64_t counts[4],other=0;
-            if(native_legacy_frame_colors(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,colors,counts,&other))
+            if(native_legacy_frame_colors(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,scanW,scanH,colors,counts,&other))
                 native_legacy_frame_colors_observed(colors,counts,other);
         }
         // The CPU path already prepared above unless a GPU offer was refused;
@@ -467,8 +483,8 @@ public:
             // Differential copy is opt-in (sheng-fb-diff=1): on hardware it reads the whole source every frame and was not faster
             // than the plain copy (143-285 ms per swap either way), and the first boots with it were followed by an unresponsive
             // lock screen that disappeared with the plain copy (int-005).
-            if(optFbDiff==1 && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
-            if(optFbDiff==1 && shadow && shadowBytes>=need)
+            if(optFbDiff==1 && sameSize && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
+            if(optFbDiff==1 && sameSize && shadow && shadowBytes>=need)
                 stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                     source->getLength(),sourceStride,width,height,shadow,shadowValid);
@@ -476,18 +492,25 @@ public:
         }
         if(stored==UINT64_MAX) {
             shadowValid=false;
-            const bool copied=optFbWc==1
-                ? native_legacy_copy_pixels_nc(const_cast<void *>(scanout),
+            const bool copied=sameSize
+                ? (optFbWc==1
+                    ? native_legacy_copy_pixels_nc(const_cast<void *>(scanout),
+                        bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                        source->getLength(),sourceStride,width,height)
+                    : native_legacy_copy_pixels(scanout,
+                        bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                        source->getLength(),sourceStride,width,height))
+                : native_legacy_copy_scaled(const_cast<void *>(scanout),
                     bootMapping->getLength(),video.v_rowBytes,sourcePixels,
-                    source->getLength(),sourceStride,width,height)
-                : native_legacy_copy_pixels(scanout,
-                    bootMapping->getLength(),video.v_rowBytes,sourcePixels,
-                    source->getLength(),sourceStride,width,height);
+                    source->getLength(),sourceStride,canvasW,canvasH,width,height);
             if(!copied) {
+                const uint32_t failW=sameSize?width:canvasW,failH=sameSize?height:canvasH;
+                const unsigned failReason=sameSize
+                    ? native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
+                        source->getLength(),sourceStride,width,height)
+                    : 0;
                 native_legacy_transfer_failed(3,request,scanout,bootMapping->getLength(),video.v_rowBytes,
-                    sourcePixels,source->getLength(),sourceStride,width,height,
-                    native_legacy_copy_reason(scanout,bootMapping->getLength(),video.v_rowBytes,sourcePixels,
-                        source->getLength(),sourceStride,width,height));
+                    sourcePixels,source->getLength(),sourceStride,failW,failH,failReason);
                 if(sourceOwned)OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
             stored=length;
@@ -555,24 +578,28 @@ public:
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+2624,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            const uint32_t canvasW=word(816),canvasH=word(820);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
                native_legacy_single_layer_state(word(792),word(796),word(800))) {
                 reason=3;bool rectangles=true;
                 const unsigned rectOffsets[]={17,81};
-                for(unsigned offset: rectOffsets) {
-                    uint32_t rect[4]={};memcpy(rect,bytes+offset,sizeof(rect));
-                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==width && rect[3]==height;
+                for(unsigned i=0;i<2;++i) {
+                    uint32_t rect[4]={};memcpy(rect,bytes+rectOffsets[i],sizeof(rect));
+                    const uint32_t rectW=i==0?canvasW:width,rectH=i==0?canvasH:height;
+                    rectangles=rectangles && rect[0]==0 && rect[1]==0 && rect[2]==rectW && rect[3]==rectH;
                 }
                 bool options=true;for(unsigned offset=804;offset<=812;offset+=4)options=options && word(offset)==0;
-                if(width && height && rectangles && options && word(816)==width && word(820)==height) {
+                if(width && height && canvasW && canvasH && canvasW<=16384 && canvasH<=16384 && rectangles && options) {
                     reason=4;
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
-                    // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
-                    // which the request's rectangles already name as the whole display, is copied.
-                    if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                    // The source canvas may equal the display (1:1) or be a
+                    // Display Zoom canvas (for example 1536x2048 -> 1200x2000).
+                    // The surface may be larger than the canvas (GPU padding);
+                    // only the canvas rectangle is read and scaled.
+                    if(native_legacy_surface_width(surface)>=canvasW && native_legacy_surface_height(surface)>=canvasH &&
                        nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+                       native_legacy_surface_bounds(canvasW,canvasH,native_legacy_surface_stride(surface),
                            native_legacy_surface_allocation(surface),memory->getLength())) {
                         reason=0;accepted=true;
                     } else {
@@ -588,8 +615,12 @@ public:
             OSObject *none[4]={};memcpy(none,bytes+2624,sizeof(none));
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             bool options=true;for(unsigned offset=804;offset<=812;offset+=4)options=options && word(offset)==0;
+            const uint32_t blankW=word(816),blankH=word(820);
+            // The blank fill uses the display size; a Display Zoom canvas is
+            // accepted because no source pixels are read.
             if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
-               word(816)==width && word(820)==height && native_legacy_blank_state(word(792),word(796),word(800))) {
+               blankW && blankH && blankW<=16384 && blankH<=16384 &&
+               native_legacy_blank_state(word(792),word(796),word(800))) {
                 reason=5;accepted=true;
             }
         }
