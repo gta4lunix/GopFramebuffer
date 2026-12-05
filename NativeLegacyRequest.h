@@ -27,6 +27,19 @@ static inline int native_legacy_blank_state(uint32_t updated,
     return background == 0;
 }
 
+// Accepted swaps wait in a small fixed table until the family retires them.
+// A request already in the table keeps its slot; a new one takes the first
+// free slot; a table with every slot pending refuses the new request (-1).
+// Never evict a pending request: the queue would no longer recognise its own
+// head and stop advancing, wedging every later swap.
+static inline int native_legacy_validated_slot(const void *const *slots,
+    unsigned count, const void *request) {
+    if (!slots || !count || !request) return -1;
+    for (unsigned i = 0; i < count; ++i) if (slots[i] == request) return (int)i;
+    for (unsigned i = 0; i < count; ++i) if (!slots[i]) return (int)i;
+    return -1;
+}
+
 // IOSurface rows and allocation have independent alignment. Copy visible
 // pixels only, after bounding every row in the real memory descriptor.
 static inline int native_legacy_surface_bounds(uint32_t width,uint32_t height,

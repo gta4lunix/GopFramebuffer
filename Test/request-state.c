@@ -65,6 +65,30 @@ int main(void) {
         assert(counts[0]+counts[1]+counts[2]+counts[3]+other==16&&counts[0]==1&&counts[3]==1&&other==2+10);
         assert(!native_legacy_frame_colors(image,sizeof(image)-1,16,4,4,colors,counts,&other)&&!counts[0]&&!other);
     }
+    {
+        // Accepted-swap slots: fill all eight, keep each request in its own
+        // slot, refuse a ninth without disturbing any pending entry, and
+        // reuse the slot a retirement freed.
+        const void *slots[8];memset(slots,0,sizeof(slots));
+        for(unsigned i=0;i<8;++i) {
+            const void *request=(const void *)(uintptr_t)(i+1);
+            assert(native_legacy_validated_slot(slots,8,request)==(int)i);
+            slots[i]=request;
+        }
+        for(unsigned i=0;i<8;++i) {
+            const void *request=(const void *)(uintptr_t)(i+1);
+            assert(native_legacy_validated_slot(slots,8,request)==(int)i);
+            assert(slots[i]==request);
+        }
+        assert(native_legacy_validated_slot(slots,8,(const void *)(uintptr_t)9)==-1);
+        for(unsigned i=0;i<8;++i)assert(slots[i]==(const void *)(uintptr_t)(i+1));
+        slots[3]=0;
+        assert(native_legacy_validated_slot(slots,8,(const void *)(uintptr_t)9)==3);
+        assert(native_legacy_validated_slot(NULL,8,(const void *)(uintptr_t)1)==-1);
+        assert(native_legacy_validated_slot(slots,0,(const void *)(uintptr_t)1)==-1);
+        // A null request is never a slot owner.
+        assert(native_legacy_validated_slot(slots,8,NULL)==-1);
+    }
     assert(native_legacy_surface_bounds(800,600,3328,1998848,1998848));
     assert(native_legacy_surface_bounds(800,600,3200,1920000,1920000));
     assert(!native_legacy_surface_bounds(800,600,3199,1920000,1920000));

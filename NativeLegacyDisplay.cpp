@@ -63,6 +63,23 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
     uint32_t scanBudget=32;
+    // Boot arguments the swap path reads on every frame, parsed once before
+    // the base start publishes anything (their values cannot change later):
+    // the gates, the reported refresh rate and the early-retire and
+    // differential-copy choices.
+    unsigned optValidate=0,optTransfer=0,optRetire=0,optCpuPresent=0;
+    unsigned optVsyncHz=0,optVsyncFixed=0;
+    unsigned optEarlyRetire=1,optFbDiff=0;
+    void parseFrameOptions() {
+        PE_parse_boot_argn("offline-legacy-validate",&optValidate,sizeof(optValidate));
+        PE_parse_boot_argn("offline-legacy-transfer",&optTransfer,sizeof(optTransfer));
+        PE_parse_boot_argn("offline-legacy-retire",&optRetire,sizeof(optRetire));
+        PE_parse_boot_argn("offline-legacy-cpu-present",&optCpuPresent,sizeof(optCpuPresent));
+        PE_parse_boot_argn("sheng-vsync",&optVsyncHz,sizeof(optVsyncHz));
+        PE_parse_boot_argn("sheng-vsync-fixed",&optVsyncFixed,sizeof(optVsyncFixed));
+        PE_parse_boot_argn("sheng-early-retire",&optEarlyRetire,sizeof(optEarlyRetire));
+        PE_parse_boot_argn("sheng-fb-diff",&optFbDiff,sizeof(optFbDiff));
+    }
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
     bool logicalPM=false;
@@ -83,17 +100,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
     // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
     // every wait on it busy), so more than one can be pending.
-    const OriginalLegacySwapRequest *validated[8]={};
+    const void *validated[8]={};
     bool isValidated(const OriginalLegacySwapRequest *request) const {
         if(!request)return false;
         for(auto entry: validated)if(entry==request)return true;
         return false;
     }
     void removeValidated(const OriginalLegacySwapRequest *request) {for(auto &entry: validated)if(entry==request)entry=nullptr;}
-    void addValidated(const OriginalLegacySwapRequest *request) {
-        if(isValidated(request))return;
-        for(auto &entry: validated)if(!entry){entry=request;return;}
-        validated[0]=request;
+    // Returns false when all eight slots still hold pending requests. The
+    // caller must then reject the swap: overwriting a pending entry would
+    // make isValidated() fail for the queue head and wedge every later swap.
+    bool addValidated(const OriginalLegacySwapRequest *request) {
+        const int slot=native_legacy_validated_slot(validated,8,request);
+        if(slot<0)return false;
+        validated[slot]=request;return true;
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuLength=0;
@@ -129,7 +149,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
     }
     void startVsync() {
-        unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
+        unsigned hz=optVsyncHz;
         if(!hz || hz>240 || !primary || !bootMapping || vsyncTimer)return;
         IOWorkLoop *loop=getWorkLoop();
         if(!loop)return;
@@ -159,9 +179,13 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void releaseShadow() {
+        if(shadow){IOFreeAligned(shadow,(vm_size_t)shadowBytes);shadow=nullptr;}
+        shadowBytes=0;shadowValid=false;
+    }
+    void free() override {stopVsync();releaseShadow();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
-        stopVsync();
+        stopVsync();releaseShadow();
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
@@ -181,6 +205,7 @@ public:
         startVsync();return true;
     }
     bool startDisplay(IOService *provider) {
+        parseFrameOptions();
         if(!IOMobileFramebufferLegacy::start(provider))return false;
         if(primary && bootMapping)announcePoweredByFirmware();
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled));
@@ -217,7 +242,7 @@ public:
         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
-        unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
+        unsigned hz=optVsyncHz;
         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
@@ -229,9 +254,9 @@ public:
     // variable refresh, so sheng-vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
-        unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
+        unsigned hz=optVsyncHz;
         if(hz<=60 || hz>240)return true;
-        unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));
+        unsigned locked=optVsyncFixed;
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
         words[0]=interval;words[1]=machTime;
@@ -255,8 +280,7 @@ public:
         kicking=false;
     }
     void kickOnce() {
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
-        if(enabled!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
+        if(optTransfer!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request))return;
         // The panic screen owns the scanout once its out-of-band request or its last-row marker is set. Retire the
@@ -266,7 +290,10 @@ public:
             bool panicOwned=(gta4l_panic_display_request!=0);
             if(!panicOwned) {
                 PE_Video panicVideo={};
-                panicOwned=PE_current_console(&panicVideo) &&
+                // PE_current_console reports success with 0, like every other
+                // caller here; a successful query whose console is this scanout
+                // lets the last-row marker decide.
+                panicOwned=!PE_current_console(&panicVideo) &&
                     panicVideo.v_baseAddr==bootMapping->getPhysicalAddress() &&
                     panicOwnsScanout(panicVideo);
             }
@@ -333,8 +360,10 @@ public:
         }
         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
+        bool prepared=false;
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            prepared=true;
         }
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
@@ -344,8 +373,7 @@ public:
             // copy (int-243: about 4.4 ms render then about 3 ms copy per frame). Retire now: the presenter holds its own reference to this
             // frame's memory, the previous frame's copy has finished (transferred held this one back), and the next swap still waits for
             // the copy because transferred stays set until finishGpuSwap.
-            unsigned early=1;PE_parse_boot_argn("sheng-early-retire",&early,sizeof(early));
-            if(early==1 && retireSwap(request,true)) {
+            if(optEarlyRetire==1 && retireSwap(request,true)) {
                 gpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
             }
             return;
@@ -374,7 +402,9 @@ public:
             if(native_legacy_frame_colors(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height,colors,counts,&other))
                 native_legacy_frame_colors_observed(colors,counts,other);
         }
-        if(!native_legacy_prepare_scanout()) {
+        // The CPU path already prepared above unless a GPU offer was refused;
+        // prepare once, not twice, per presented frame.
+        if(!prepared && !native_legacy_prepare_scanout()) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -385,10 +415,8 @@ public:
             // Differential copy is opt-in (sheng-fb-diff=1): on hardware it reads the whole source every frame and was not faster
             // than the plain copy (143-285 ms per swap either way), and the first boots with it were followed by an unresponsive
             // lock screen that disappeared with the plain copy (int-005).
-            static int diffOff=-1;
-            if(diffOff<0){unsigned v=0;PE_parse_boot_argn("sheng-fb-diff",&v,sizeof v);diffOff=(v!=1);}
-            if(!diffOff && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
-            if(!diffOff && shadow && shadowBytes>=need)
+            if(optFbDiff==1 && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
+            if(optFbDiff==1 && shadow && shadowBytes>=need)
                 stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                     source->getLength(),sourceStride,width,height,shadow,shadowValid);
@@ -435,10 +463,7 @@ public:
     }
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {
-        unsigned retire=0,cpuPresent=0;
-        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
-        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
-        if(!(retire==1 || cpuPresent==1 || force))return false;
+        if(!(optRetire==1 || optCpuPresent==1 || force))return false;
         if(!activateOnlyPendingSwap(request))return false;
         removeValidated(request);
         IOMobileFramebufferLegacy::completeCurrentSwap();
@@ -469,7 +494,7 @@ public:
         auto bytes=reinterpret_cast<const unsigned char *>(request);
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
+        unsigned enabled=optValidate;
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+2624,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -511,7 +536,11 @@ public:
                 reason=5;accepted=true;
             }
         }
-        if(accepted)addValidated(request);else removeValidated(request);
+        if(accepted) {
+            // Reason 6: the accepted table is full. Refusing keeps every
+            // pending swap recognisable; overwriting would wedge the queue.
+            if(!addValidated(request)) {accepted=false;reason=6;}
+        } else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
     // The original slot-188 caller passes a uint32_t output and consumes an
