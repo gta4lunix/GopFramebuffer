@@ -60,6 +60,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
     uint32_t scanBudget=32;
+    unsigned optBootLogo=0;
+    bool hasPresentedSurface=false;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
     bool logicalPM=false;
@@ -146,7 +148,7 @@ public:
     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
-        transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
+        transferred=false;hasPresentedSurface=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
     }
@@ -161,6 +163,8 @@ public:
         setter(this,&request,false);
     }
     bool start(IOService *provider) override {
+        optBootLogo=0;hasPresentedSurface=false;
+        PE_parse_boot_argn("gta4l-boot-logo",&optBootLogo,sizeof(optBootLogo));
         if(!startDisplay(provider))return false;
         startVsync();return true;
     }
@@ -263,6 +267,13 @@ public:
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            if(optBootLogo==1 && !hasPresentedSurface) {
+                // Retire a validated empty startup swap without clearing the splash.
+                transferred=true;
+                native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                finishTransfer(request);
+                return;
+            }
             volatile void *blankDestination=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());
             if(!native_legacy_fill_pixels(blankDestination,
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
@@ -374,6 +385,7 @@ public:
         __asm__ volatile("dsb sy" ::: "memory");
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
         OSSafeReleaseNULL(source);transferred=true;
+        hasPresentedSurface=true;
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         finishTransfer(request);
     }
@@ -382,6 +394,7 @@ public:
         const OriginalLegacySwapRequest *request=gpuRequest;
         if(!request)return;
         gpuRequest=nullptr;
+        if(status==0)hasPresentedSurface=true;
         if(gpuRetired) {
             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
             // (the next one takes the CPU copy).
